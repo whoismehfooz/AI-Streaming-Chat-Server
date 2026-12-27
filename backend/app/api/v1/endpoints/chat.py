@@ -1,3 +1,4 @@
+'''
 import json
 import logging
 from collections.abc import AsyncGenerator
@@ -119,3 +120,4 @@ async def stream_chat_message(
             "X-Accel-Buffering": "no",
         },
     )
+'''

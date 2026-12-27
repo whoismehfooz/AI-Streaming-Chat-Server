@@ -31,9 +31,9 @@ app = FastAPI(
 )
 
 
-app.include_router(chat_router)
-app.include_router(conversation_router)
-app.include_router(message_router)
+# app.include_router(chat_router)
+# app.include_router(conversation_router)
+# app.include_router(message_router)
 
 register_exception_handlers(app)
 

@@ -1,13 +1,9 @@
 """Application workflows for authenticated-session management.
 
-Session ownership is enforced in repository queries. Every operation that
-changes a session and its refresh credentials is committed as one database
-transaction. Repositories only flush; this service owns the transaction.
-
-This service deliberately does not implement rate limiting. The supplied
-Auth models contain no rate-limit persistence model, so a PostgreSQL-backed
-limiter must be added as a separate persistence concern before the Auth
-rate-limiting requirement can be considered complete.
+Every session mutation and associated refresh-token revocation is committed in
+one transaction. Mutations acquire locks in the shared security order:
+user -> sessions -> refresh-token rows. Ownership is enforced by repository
+queries, and public pagination is bounded to avoid unbounded response sizes.
 """
 
 from __future__ import annotations
@@ -16,11 +12,11 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import SessionRevocationReason
 from app.exceptions.resources import SessionNotFoundException, UserNotFoundException
+from app.modules.auth.models.session import AuthSession
 from app.modules.auth.repositories.session_repository import SessionRepository
 from app.modules.auth.repositories.token_repository import TokenRepository
 from app.modules.auth.schemas.session import (
@@ -33,12 +29,15 @@ from app.modules.users.repositories.user_repository import UserRepository
 
 
 logger = logging.getLogger(__name__)
+_MAX_SESSION_PAGE_SIZE = 100
 
 
 class SessionService:
-    """Manage the authenticated user's own sessions and refresh credentials."""
+    """Manage only the authenticated user's own persisted sessions."""
 
     def __init__(self, session: AsyncSession) -> None:
+        if session is None:
+            raise ValueError("session is required.")
         self.session = session
         self.session_repository = SessionRepository(session)
         self.token_repository = TokenRepository(session)
@@ -58,11 +57,23 @@ class SessionService:
         if not isinstance(value, uuid.UUID):
             raise TypeError(f"{field_name} must be a UUID instance.")
 
-    async def _rollback_safely(self, operation: str) -> None:
-        try:
-            await self.session.rollback()
-        except SQLAlchemyError:
-            logger.exception("Database rollback failed during %s.", operation)
+    @staticmethod
+    def _validate_pagination(*, limit: int, offset: int) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer.")
+        if limit > _MAX_SESSION_PAGE_SIZE:
+            raise ValueError(
+                f"limit cannot exceed {_MAX_SESSION_PAGE_SIZE} sessions per page."
+            )
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer.")
+
+    async def _lock_user(self, user_id: uuid.UUID) -> None:
+        """Acquire the user lock before any session/token row locks."""
+
+        user = await self.user_repository.get_by_id_for_update(user_id)
+        if user is None:
+            raise UserNotFoundException()
 
     async def list_sessions(
         self,
@@ -72,29 +83,22 @@ class SessionService:
         offset: int = 0,
         current_session_id: uuid.UUID | None = None,
     ) -> SessionListResponse:
-        """Return a paginated session history restricted to ``user_id``."""
+        """Return paginated session history scoped to ``user_id``."""
 
         self._validate_uuid(user_id, field_name="user_id")
         if current_session_id is not None:
-            self._validate_uuid(
-                current_session_id,
-                field_name="current_session_id",
-            )
+            self._validate_uuid(current_session_id, field_name="current_session_id")
+        self._validate_pagination(limit=limit, offset=offset)
 
-        # Repository validates limit and offset, keeping the same pagination
-        # contract across all persistence operations.
         sessions = await self.session_repository.list_by_user(
             user_id,
             limit=limit,
             offset=offset,
         )
         total_count = await self.session_repository.count_by_user(user_id)
-
         items = [
             SessionResponse.model_validate(auth_session).model_copy(
-                update={
-                    "is_current": auth_session.id == current_session_id,
-                }
+                update={"is_current": auth_session.id == current_session_id}
             )
             for auth_session in sessions
         ]
@@ -112,18 +116,15 @@ class SessionService:
         *,
         now: datetime | None = None,
     ) -> SessionRevocationResponse:
-        """Revoke one session belonging to the authenticated user.
-
-        A session belonging to another user is indistinguishable from a
-        missing session. Its outstanding refresh credentials are revoked in
-        the same transaction as the session.
-        """
+        """Revoke one owned session and its refresh tokens atomically."""
 
         self._validate_uuid(user_id, field_name="user_id")
         self._validate_uuid(session_id, field_name="session_id")
         current_time = self._utc_now(now)
 
         try:
+            # Match password-change and account-security lock ordering.
+            await self._lock_user(user_id)
             auth_session = await self.session_repository.get_by_id_for_user_for_update(
                 session_id=session_id,
                 user_id=user_id,
@@ -144,13 +145,9 @@ class SessionService:
                 revoked_at=current_time,
             )
 
-            # Validate and materialize the response before commit. This avoids
-            # depending on ORM attribute access after commit, even if a caller
-            # supplies a sessionmaker with expire_on_commit=True.
             if auth_session.revocation_reason is None or auth_session.revoked_at is None:
-                raise RuntimeError(
-                    "Session has an inconsistent revocation state."
-                )
+                raise RuntimeError("Session has an inconsistent revocation state.")
+
             response = SessionRevocationResponse(
                 session_id=auth_session.id,
                 revoked=not was_revoked,
@@ -191,23 +188,17 @@ class SessionService:
         current_time = self._utc_now(now)
 
         try:
-            user = await self.user_repository.get_by_id(user_id)
-            if user is None:
-                raise UserNotFoundException()
-
+            await self._lock_user(user_id)
             revoked_sessions = await self.session_repository.revoke_all_for_user(
                 user_id,
                 reason=SessionRevocationReason.LOGOUT,
                 revoked_at=current_time,
             )
-            # Includes refresh tokens attached to already-revoked or expired
-            # sessions, ensuring no outstanding refresh credential survives.
             await self.token_repository.revoke_refresh_tokens_for_user(
                 user_id,
                 revoked_at=current_time,
             )
             await self.session.commit()
-
             return GlobalSessionRevocationResponse(
                 revoked_count=revoked_sessions,
             )
@@ -215,3 +206,14 @@ class SessionService:
         except BaseException:
             await self._rollback_safely("global session revocation")
             raise
+
+    async def _rollback_safely(self, operation: str) -> None:
+        """Attempt rollback without masking the original failure."""
+
+        try:
+            await self.session.rollback()
+        except BaseException:
+            logger.exception("Database rollback failed during %s.", operation)
+
+
+__all__ = ["SessionService"]

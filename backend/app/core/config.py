@@ -57,6 +57,10 @@ class Settings(BaseSettings):
         min_length=1,
     )
 
+    # Independent key used only to pseudonymize authentication rate-limit
+    # identifiers. It must not be reused as the JWT signing secret.
+    AUTH_RATE_LIMIT_HMAC_SECRET: SecretStr | None = None
+
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=15, gt=0)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, gt=0)
 
@@ -131,6 +135,21 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("AUTH_RATE_LIMIT_HMAC_SECRET")
+    @classmethod
+    def validate_auth_rate_limit_hmac_secret(
+        cls,
+        value: SecretStr | None,
+    ) -> SecretStr | None:
+        if value is None:
+            return None
+        secret_bytes = value.get_secret_value().encode("utf-8")
+        if len(secret_bytes) < 32:
+            raise ValueError(
+                "AUTH_RATE_LIMIT_HMAC_SECRET must contain at least 32 UTF-8 bytes."
+            )
+        return value
+
     @field_validator("JWT_ISSUER", "JWT_AUDIENCE")
     @classmethod
     def normalize_jwt_identifier(cls, value: str) -> str:
@@ -157,6 +176,19 @@ class Settings(BaseSettings):
             raise ValueError(
                 "TEST_DATABASE_URL must not equal DATABASE_URL."
             )
+
+        if self.APP_ENV in {"staging", "production"}:
+            if self.AUTH_RATE_LIMIT_HMAC_SECRET is None:
+                raise ValueError(
+                    "AUTH_RATE_LIMIT_HMAC_SECRET is required in staging and production."
+                )
+            if (
+                self.AUTH_RATE_LIMIT_HMAC_SECRET.get_secret_value()
+                == self.JWT_SECRET_KEY.get_secret_value()
+            ):
+                raise ValueError(
+                    "AUTH_RATE_LIMIT_HMAC_SECRET must differ from JWT_SECRET_KEY."
+                )
 
         if self.APP_ENV == "production":
             if self.DEBUG:

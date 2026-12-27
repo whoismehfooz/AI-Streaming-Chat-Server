@@ -1,3 +1,4 @@
+"""
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
@@ -94,3 +95,4 @@ async def delete_conversation(
             "Conversation Not Found.",
             status_code=status.HTTP_404_NOT_FOUND,
         )
+"""

@@ -1,3 +1,4 @@
+"""
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
@@ -86,3 +87,4 @@ async def list_messages(
         limit=limit,
         offset=offset
     )
+"""

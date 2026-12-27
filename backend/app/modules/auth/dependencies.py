@@ -1,49 +1,45 @@
-"""FastAPI dependencies for authentication and verified-user authorization.
+"""FastAPI dependency composition for authentication workflows.
 
-Authentication establishes *who* is making a request. Verified-user
-authorization establishes whether that authenticated account has completed
-email verification. These are deliberately separate dependencies so public
-account-recovery and verification operations can remain available to an
-authenticated-but-unverified account where their endpoint policy permits it.
+Authentication resolves a valid access JWT to a live persisted session and
+active user. Email verification remains a separate authorization requirement:
+only routes that explicitly depend on ``CurrentVerifiedUser`` require it.
 
-The dependency chain is:
-
-    Authorization: Bearer <access JWT>
-        -> TokenService JWT validation
-        -> persistent PostgreSQL session validation
-        -> active-account validation
-        -> AuthenticatedPrincipal
-        -> CurrentUser
-        -> CurrentVerifiedUser (when an operation requires verification)
-
-This module is an HTTP dependency layer only. It does not own database
-transactions, mutate account state, implement resource ownership, or impose
-email verification on every authenticated endpoint. The request-scoped DB
-dependency owns session cleanup and service methods own write transactions.
+Service factories share FastAPI's request-scoped AsyncSession dependency and
+PostgreSQL-backed rate limiter. The email sender is provider-neutral. When
+Resend is not configured in development/testing, a safe unavailable adapter
+is supplied so account creation and non-enumerating recovery responses can
+still work while delivery reports failure. Production settings require the
+Resend API key at startup.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Annotated
 import uuid
+from dataclasses import dataclass
+from typing import Annotated, cast
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.db.dependencies import get_db_session
 from app.exceptions.authentication import (
     AuthenticationRequiredException,
     EmailVerificationRequiredException,
 )
+from app.integrations.email.base import AuthEmailSender, EmailProviderError
+from app.integrations.email.resend_client import ResendEmailClient
 from app.modules.auth.models.session import AuthSession
+from app.modules.auth.services.auth_service import AuthService
+from app.modules.auth.services.email_verification_service import EmailVerificationService
+from app.modules.auth.services.password_service import PasswordService
+from app.modules.auth.services.rate_limit_service import AuthenticationRateLimiter
+from app.modules.auth.services.session_service import SessionService
 from app.modules.auth.services.token_service import AccessTokenClaims, TokenService
 from app.modules.users.models.user import User
 
 
-# auto_error=False allows the application to return its standard authentication
-# exception for missing credentials instead of FastAPI's default HTTP response.
 bearer_access_token_scheme = HTTPBearer(
     auto_error=False,
     scheme_name="BearerAccessToken",
@@ -52,9 +48,35 @@ bearer_access_token_scheme = HTTPBearer(
 )
 
 
+class _UnavailableAuthEmailSender:
+    """Safe development fallback when transactional email is not configured."""
+
+    @staticmethod
+    def _unavailable(operation: str) -> EmailProviderError:
+        return EmailProviderError(
+            operation=operation,
+            provider_code="not_configured",
+            retryable=False,
+        )
+
+    async def send_verification_email(self, *, recipient: str, token: str) -> None:
+        raise self._unavailable("send_verification_email")
+
+    async def send_password_reset_email(self, *, recipient: str, token: str) -> None:
+        raise self._unavailable("send_password_reset_email")
+
+    async def send_email_change_verification_email(
+        self,
+        *,
+        recipient: str,
+        token: str,
+    ) -> None:
+        raise self._unavailable("send_email_change_verification_email")
+
+
 @dataclass(frozen=True, slots=True)
 class AuthenticatedPrincipal:
-    """Identity resolved from a valid access JWT and live database session."""
+    """Identity resolved from a valid access JWT and a live DB session."""
 
     user: User
     session: AuthSession
@@ -62,9 +84,85 @@ class AuthenticatedPrincipal:
 
     @property
     def user_id(self) -> uuid.UUID:
-        """Stable authenticated user identifier for service-layer ownership checks."""
-
         return self.user.id
+
+
+async def get_authentication_rate_limiter() -> AuthenticationRateLimiter:
+    """Provide a stateless limiter whose quota state lives in PostgreSQL."""
+
+    return AuthenticationRateLimiter()
+
+
+async def get_auth_email_sender() -> AuthEmailSender:
+    """Provide the configured Resend adapter or a safe unavailable adapter."""
+
+    if settings.RESEND_API_KEY is None:
+        return cast(AuthEmailSender, _UnavailableAuthEmailSender())
+    return ResendEmailClient(settings)
+
+
+async def get_token_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    rate_limiter: Annotated[
+        AuthenticationRateLimiter,
+        Depends(get_authentication_rate_limiter),
+    ],
+) -> TokenService:
+    return TokenService(session, rate_limiter=rate_limiter)
+
+
+async def get_email_verification_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    email_sender: Annotated[AuthEmailSender, Depends(get_auth_email_sender)],
+    rate_limiter: Annotated[
+        AuthenticationRateLimiter,
+        Depends(get_authentication_rate_limiter),
+    ],
+) -> EmailVerificationService:
+    return EmailVerificationService(
+        session,
+        email_sender=email_sender,
+        rate_limiter=rate_limiter,
+    )
+
+
+async def get_auth_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    email_verification_service: Annotated[
+        EmailVerificationService,
+        Depends(get_email_verification_service),
+    ],
+    rate_limiter: Annotated[
+        AuthenticationRateLimiter,
+        Depends(get_authentication_rate_limiter),
+    ],
+) -> AuthService:
+    return AuthService(
+        session,
+        email_verification_workflow=email_verification_service,
+        rate_limiter=rate_limiter,
+    )
+
+
+async def get_password_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    email_sender: Annotated[AuthEmailSender, Depends(get_auth_email_sender)],
+    rate_limiter: Annotated[
+        AuthenticationRateLimiter,
+        Depends(get_authentication_rate_limiter),
+    ],
+) -> PasswordService:
+    return PasswordService(
+        session,
+        email_sender=email_sender,
+        rate_limiter=rate_limiter,
+    )
+
+
+async def get_session_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> SessionService:
+    return SessionService(session)
 
 
 async def get_current_principal(
@@ -72,27 +170,18 @@ async def get_current_principal(
         HTTPAuthorizationCredentials | None,
         Depends(bearer_access_token_scheme),
     ],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    token_service: Annotated[TokenService, Depends(get_token_service)],
 ) -> AuthenticatedPrincipal:
-    """Authenticate the request and resolve its user and persistent session.
-
-    TokenService validates the JWT signature, configured algorithm, issuer,
-    audience, required claims, token type and time claims. It then validates the
-    persistent PostgreSQL session and confirms that the account still exists
-    and is active. No raw access token is logged, stored or returned here.
-    """
+    """Authenticate bearer credentials and resolve their persisted identity."""
 
     if credentials is None:
         raise AuthenticationRequiredException()
-
-    if credentials.scheme.lower() != "bearer" or not credentials.credentials:
+    if credentials.scheme.casefold() != "bearer" or not credentials.credentials:
         raise AuthenticationRequiredException()
 
-    token_service = TokenService(session)
     user, auth_session, claims = await token_service.authenticate_access_token(
         credentials.credentials
     )
-
     return AuthenticatedPrincipal(
         user=user,
         session=auth_session,
@@ -103,60 +192,35 @@ async def get_current_principal(
 async def get_current_user(
     principal: Annotated[AuthenticatedPrincipal, Depends(get_current_principal)],
 ) -> User:
-    """Return the active user authenticated for the current request."""
-
     return principal.user
 
 
 async def get_current_session(
     principal: Annotated[AuthenticatedPrincipal, Depends(get_current_principal)],
 ) -> AuthSession:
-    """Return the active persistent session authenticated for the request."""
-
     return principal.session
 
 
 async def get_current_user_id(
     principal: Annotated[AuthenticatedPrincipal, Depends(get_current_principal)],
 ) -> uuid.UUID:
-    """Return the authenticated user's UUID for service-layer ownership checks."""
-
     return principal.user_id
 
 
 async def get_current_access_token_claims(
     principal: Annotated[AuthenticatedPrincipal, Depends(get_current_principal)],
 ) -> AccessTokenClaims:
-    """Return validated access-token claims without exposing the raw JWT."""
-
     return principal.claims
 
 
 async def get_verified_user(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> User:
-    """Require an authenticated, active user whose email is verified.
-
-    Use this dependency only on operations whose policy requires verified
-    email ownership, such as protected application functionality. Do not apply
-    it globally: login, logout, refresh, verification, resend, password-reset
-    and other account-recovery routes may intentionally need different rules.
-
-    The verification state is read from the database-resolved User returned by
-    TokenService, never from a JWT claim or client-supplied field. This keeps
-    the authorization decision tied to persisted account state and means a
-    verification-state change is observed on the next authenticated request.
-    """
-
     if current_user.is_verified is not True:
         raise EmailVerificationRequiredException()
-
     return current_user
 
 
-# Reusable dependency annotations keep endpoint signatures concise. FastAPI's
-# per-request dependency cache ensures these values share the same principal
-# and database dependency resolution when used together in one request.
 CurrentPrincipal = Annotated[AuthenticatedPrincipal, Depends(get_current_principal)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 CurrentVerifiedUser = Annotated[User, Depends(get_verified_user)]
@@ -177,10 +241,17 @@ __all__ = [
     "CurrentUserId",
     "CurrentVerifiedUser",
     "bearer_access_token_scheme",
+    "get_auth_email_sender",
+    "get_auth_service",
+    "get_authentication_rate_limiter",
     "get_current_access_token_claims",
     "get_current_principal",
     "get_current_session",
     "get_current_user",
     "get_current_user_id",
+    "get_email_verification_service",
+    "get_password_service",
+    "get_session_service",
+    "get_token_service",
     "get_verified_user",
 ]

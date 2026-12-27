@@ -3,11 +3,11 @@
 This service protects account-security invariants that must remain true even
 when operations are called outside HTTP endpoints:
 
-* generic profile updates cannot bypass verified email change;
+* email changes are handled only by the verified email-change workflow;
 * password-hash changes invalidate existing authenticated sessions;
 * account deactivation revokes sessions and outstanding authentication tokens;
 * administrative un-verification invalidates existing sessions;
-* all security transitions lock the user row before locking dependent rows.
+* security transitions lock the user row before dependent session/token rows.
 
 Repositories flush but never commit. ``commit=True`` makes this service own
 its transaction; ``commit=False`` leaves commit/rollback to the caller so the
@@ -19,9 +19,8 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import SessionRevocationReason
@@ -32,9 +31,6 @@ from app.modules.auth.repositories.session_repository import SessionRepository
 from app.modules.auth.repositories.token_repository import TokenRepository
 from app.modules.users.models.user import User
 from app.modules.users.repositories.user_repository import UserRepository
-
-if TYPE_CHECKING:
-    from app.modules.users.schemas.user import UserUpdate
 
 
 logger = logging.getLogger(__name__)
@@ -56,12 +52,19 @@ class UserService:
         self.token_repository = TokenRepository(session)
 
     async def _rollback_if_owned(self, *, commit: bool, operation: str) -> None:
+        """Best-effort rollback without masking the original operation error."""
         if not commit:
             return
         try:
             await self.session.rollback()
-        except SQLAlchemyError:
-            logger.exception("Database rollback failed during %s.", operation)
+        except BaseException as rollback_error:
+            # Driver exceptions can contain SQL and bound values. Log only the
+            # exception type, and preserve the exception that triggered rollback.
+            logger.error(
+                "Database rollback failed during %s (rollback_error_type=%s).",
+                operation,
+                type(rollback_error).__name__,
+            )
 
     @staticmethod
     def _validate_uuid(user_id: uuid.UUID, *, field_name: str = "user_id") -> None:
@@ -76,15 +79,22 @@ class UserService:
         if not normalized_email:
             raise ValueError("email cannot be empty.")
         if len(normalized_email) > _MAX_EMAIL_LENGTH:
-            raise ValueError("email cannot exceed 320 characters.")
+            raise ValueError(
+                f"email cannot exceed {_MAX_EMAIL_LENGTH} characters."
+            )
         return normalized_email
 
     @staticmethod
     def _validate_password_hash(password_hash: str) -> None:
-        if not isinstance(password_hash, str) or not password_hash.strip():
-            raise ValueError("password_hash must be a non-empty string.")
+        if not isinstance(password_hash, str):
+            raise TypeError("password_hash must be a string.")
+        if not password_hash.strip():
+            raise ValueError("password_hash cannot be empty or whitespace.")
         if len(password_hash) > _MAX_PASSWORD_HASH_LENGTH:
-            raise ValueError("password_hash cannot exceed 255 characters.")
+            raise ValueError(
+                "password_hash cannot exceed "
+                f"{_MAX_PASSWORD_HASH_LENGTH} characters."
+            )
 
     @staticmethod
     def _validate_pagination(*, limit: int, offset: int) -> None:
@@ -95,6 +105,7 @@ class UserService:
 
     @staticmethod
     def _is_email_unique_violation(exc: IntegrityError) -> bool:
+        """Identify the named email constraint without depending on a driver."""
         original_error = exc.orig
         candidates = (
             original_error,
@@ -111,6 +122,8 @@ class UserService:
             )
             if constraint_name == _EMAIL_UNIQUE_CONSTRAINT:
                 return True
+
+        # SQLite does not expose PostgreSQL-style constraint diagnostics.
         error_text = str(original_error).lower()
         return (
             _EMAIL_UNIQUE_CONSTRAINT in error_text
@@ -138,9 +151,13 @@ class UserService:
         revoke_email_tokens: bool = True,
         revoke_password_reset_tokens: bool = True,
     ) -> None:
-        """Revoke all persisted credentials after the user row is locked."""
-        # ``now`` is validated by each repository operation. The user lock is
-        # acquired before dependent session/token locks to keep a stable order.
+        """Revoke persisted credentials after the user row has been locked.
+
+        ``revoke_email_verification_tokens_for_user`` revokes all outstanding
+        email-verification token rows, including tokens with a pending email
+        change. The narrower email-change repository method is therefore not
+        called as well: doing so would issue a redundant update in this flow.
+        """
         await self.session_repository.revoke_all_for_user(
             user_id,
             reason=reason,
@@ -178,6 +195,7 @@ class UserService:
             existing_user = await self.repository.get_by_email(normalized_email)
             if existing_user is not None:
                 raise EmailAlreadyRegisteredException()
+
             user = await self.repository.create(normalized_email, password_hash)
             return await self._finish_write(user, commit=commit)
         except IntegrityError as exc:
@@ -207,27 +225,6 @@ class UserService:
         self._validate_pagination(limit=limit, offset=offset)
         return await self.repository.lists(limit=limit, offset=offset)
 
-    async def update_user(
-        self,
-        user_id: uuid.UUID,
-        user_data: UserUpdate,
-        *,
-        commit: bool = True,
-    ) -> User:
-        """Reject generic email updates; verified email change has its own flow."""
-        self._validate_uuid(user_id)
-        if user_data is None:
-            raise TypeError("user_data is required.")
-        updates = user_data.model_dump(exclude_unset=True)
-        if not updates:
-            raise ValueError("At least one user field must be provided.")
-        if "email" in updates:
-            raise ValueError(
-                "Email addresses must be changed through "
-                "EmailVerificationService.request_email_change()."
-            )
-        raise ValueError("UserUpdate contains unsupported fields.")
-
     async def set_user_password_hash(
         self,
         user_id: uuid.UUID,
@@ -235,7 +232,7 @@ class UserService:
         *,
         commit: bool = True,
     ) -> User:
-        """Set a trusted pre-hashed password and invalidate all old sessions.
+        """Set a trusted pre-hashed password and invalidate old credentials.
 
         User-facing password changes and resets must use PasswordService,
         which verifies the current/reset credential and applies password policy.
@@ -247,6 +244,7 @@ class UserService:
             user = await self._lock_user(user_id)
             if not user.is_active:
                 raise AccountInactiveException()
+
             await self.repository.update(user, password_hash=password_hash)
             await self._revoke_user_credentials(
                 user.id,
@@ -255,7 +253,10 @@ class UserService:
             )
             return await self._finish_write(user, commit=commit)
         except BaseException:
-            await self._rollback_if_owned(commit=commit, operation="password hash update")
+            await self._rollback_if_owned(
+                commit=commit,
+                operation="password hash update",
+            )
             raise
 
     async def set_user_active_status(
@@ -270,8 +271,7 @@ class UserService:
             raise TypeError("is_active must be a boolean.")
         try:
             user = await self._lock_user(user_id)
-            was_active = user.is_active
-            if was_active == is_active:
+            if user.is_active == is_active:
                 return await self._finish_write(user, commit=commit)
 
             await self.repository.update(user, is_active=is_active)
@@ -283,7 +283,10 @@ class UserService:
                 )
             return await self._finish_write(user, commit=commit)
         except BaseException:
-            await self._rollback_if_owned(commit=commit, operation="account status update")
+            await self._rollback_if_owned(
+                commit=commit,
+                operation="account status update",
+            )
             raise
 
     async def set_user_verified_status(
@@ -293,7 +296,7 @@ class UserService:
         *,
         commit: bool = True,
     ) -> User:
-        """Allow trusted un-verification, never bypass proof to verify an email."""
+        """Allow trusted un-verification, never bypass proof to verify email."""
         self._validate_uuid(user_id)
         if not isinstance(is_verified, bool):
             raise TypeError("is_verified must be a boolean.")
@@ -302,10 +305,12 @@ class UserService:
                 "Email verification can only be completed through "
                 "EmailVerificationService.verify_email()."
             )
+
         try:
             user = await self._lock_user(user_id)
             if not user.is_verified:
                 return await self._finish_write(user, commit=commit)
+
             await self.repository.update(user, is_verified=False)
             await self._revoke_user_credentials(
                 user.id,
@@ -314,7 +319,10 @@ class UserService:
             )
             return await self._finish_write(user, commit=commit)
         except BaseException:
-            await self._rollback_if_owned(commit=commit, operation="email verification status update")
+            await self._rollback_if_owned(
+                commit=commit,
+                operation="email verification status update",
+            )
             raise
 
     async def delete_user(
@@ -326,13 +334,17 @@ class UserService:
         self._validate_uuid(user_id)
         try:
             user = await self._lock_user(user_id)
-            # Database ON DELETE CASCADE relationships remove dependent
-            # sessions and token records in the same transaction.
+            # The user foreign keys on sessions and token records are configured
+            # with ON DELETE CASCADE. Conversation/message deletion cascades
+            # through the user's conversation relationship and database FK.
             await self.repository.delete(user)
             if commit:
                 await self.session.commit()
         except BaseException:
-            await self._rollback_if_owned(commit=commit, operation="user deletion")
+            await self._rollback_if_owned(
+                commit=commit,
+                operation="user deletion",
+            )
             raise
 
 

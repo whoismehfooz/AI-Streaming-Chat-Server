@@ -1,17 +1,25 @@
 """JWT access-token and persistent refresh-token lifecycle management.
 
-JWT handling belongs to the Auth domain, while reusable cryptographic
-primitives remain in ``app.core.security``. Refresh credentials are opaque,
-random values; only their SHA-256 digests are persisted.
+Access tokens are signed JWTs, but they are not treated as fully stateless:
+every authenticated request resolves the token's user and persistent session
+so logout, password changes, account deactivation, and session revocation take
+effect immediately. Refresh credentials are opaque random values; only their
+SHA-256 digests are persisted.
 
-All write workflows own their transaction. ``issue_token_pair`` is the one
-exception: it only flushes so AuthService can atomically commit it with the
-new session and any password-hash upgrade.
+Transaction ownership
+---------------------
+* ``issue_token_pair`` flushes but never commits. Login owns the transaction
+  that creates the session and its first refresh token.
+* ``refresh`` owns the rotation transaction and commits token consumption,
+  session activity, and replacement-token creation atomically.
+* Refresh rate-limit accounting uses the limiter's independent PostgreSQL
+  session and commits separately from the credential-rotation transaction.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -50,6 +58,10 @@ from app.modules.auth.models.session import AuthSession
 from app.modules.auth.repositories.session_repository import SessionRepository
 from app.modules.auth.repositories.token_repository import TokenRepository
 from app.modules.auth.schemas.tokens import RefreshTokenRequest, TokenPairResponse
+from app.modules.auth.services.rate_limit_service import (
+    AuthenticationRateLimiter,
+    AuthenticationRateLimitOperation,
+)
 from app.modules.users.models.user import User
 from app.modules.users.repositories.user_repository import UserRepository
 
@@ -72,14 +84,37 @@ class AccessTokenClaims:
 class TokenService:
     """Issue, decode, validate, rotate and revoke authentication credentials."""
 
-    _JWT_REQUIRED_CLAIMS = ("sub", "sid", "jti", "iss", "aud", "iat", "nbf", "exp", "token_type")
+    _JWT_REQUIRED_CLAIMS = (
+        "sub",
+        "sid",
+        "jti",
+        "iss",
+        "aud",
+        "iat",
+        "nbf",
+        "exp",
+        "token_type",
+    )
     _MAX_ACCESS_TOKEN_LENGTH = 8192
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        rate_limiter: AuthenticationRateLimiter | None = None,
+    ) -> None:
+        if session is None:
+            raise ValueError("session is required.")
+
         self.session = session
         self.session_repository = SessionRepository(session)
         self.token_repository = TokenRepository(session)
         self.user_repository = UserRepository(session)
+        self.rate_limiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else AuthenticationRateLimiter()
+        )
 
     @staticmethod
     def _utc_now(value: datetime | None = None) -> datetime:
@@ -94,6 +129,18 @@ class TokenService:
     def _timestamp(value: datetime) -> int:
         return int(value.timestamp())
 
+    @staticmethod
+    def _numeric_date(value: object, *, claim_name: str) -> datetime:
+        """Validate and convert a JWT NumericDate claim to an aware datetime."""
+
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(f"JWT {claim_name} claim must be a finite number.")
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+
     def create_access_token(
         self,
         *,
@@ -101,7 +148,7 @@ class TokenService:
         session_id: uuid.UUID,
         now: datetime | None = None,
     ) -> str:
-        """Create a short-lived signed access JWT for one user session."""
+        """Create a short-lived signed access JWT for one persisted session."""
 
         if not isinstance(user_id, uuid.UUID) or not isinstance(session_id, uuid.UUID):
             raise TypeError("user_id and session_id must be UUID instances.")
@@ -142,10 +189,17 @@ class TokenService:
     ) -> TokenPairResponse:
         """Issue access and refresh credentials without committing the session.
 
-        This method is used by AuthService during login and by this service
-        during refresh rotation. The raw refresh token is returned once to the
-        caller; only its digest is sent to the repository.
+        The raw refresh token is returned once to the caller. Only its digest
+        is passed to the repository. The owning application workflow must
+        commit the session and refresh-token row in one transaction.
         """
+
+        if not isinstance(user_id, uuid.UUID) or not isinstance(session_id, uuid.UUID):
+            raise TypeError("user_id and session_id must be UUID instances.")
+        if family_id is not None and not isinstance(family_id, uuid.UUID):
+            raise TypeError("family_id must be a UUID instance or None.")
+        if parent_token_id is not None and not isinstance(parent_token_id, uuid.UUID):
+            raise TypeError("parent_token_id must be a UUID instance or None.")
 
         current_time = self._utc_now(now)
         auth_session = await self.session_repository.get_by_id_for_user(
@@ -197,7 +251,14 @@ class TokenService:
         *,
         now: datetime | None = None,
     ) -> AccessTokenClaims:
-        """Verify JWT signature, algorithm, issuer, audience, time and claims."""
+        """Verify JWT cryptography, issuer/audience, type and temporal claims.
+
+        PyJWT's built-in time checks use the process wall clock. They are
+        disabled here so the service's injected ``now`` is authoritative and
+        deterministic in tests. Signature, algorithm, issuer and audience
+        verification remain enabled in the JWT library; NumericDate semantics
+        are then validated explicitly below.
+        """
 
         if not isinstance(encoded_token, str) or not encoded_token:
             raise MalformedAccessTokenException()
@@ -214,15 +275,17 @@ class TokenService:
                 options={
                     "require": list(self._JWT_REQUIRED_CLAIMS),
                     "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_iat": True,
-                    "verify_nbf": True,
+                    "verify_exp": False,
+                    "verify_iat": False,
+                    "verify_nbf": False,
                     "verify_iss": True,
                     "verify_aud": True,
                 },
                 leeway=0,
             )
         except jwt.ExpiredSignatureError as exc:
+            # Defensive compatibility if a PyJWT version performs this check
+            # despite the explicit option above.
             raise ExpiredAccessTokenException() from exc
         except jwt.InvalidAlgorithmError as exc:
             raise InvalidTokenAlgorithmException() from exc
@@ -239,6 +302,8 @@ class TokenService:
         except InvalidTokenError as exc:
             raise InvalidAccessTokenException() from exc
 
+        if not isinstance(payload, dict):
+            raise InvalidTokenClaimsException()
         if payload.get("token_type") != AuthTokenType.ACCESS.value:
             raise UnsupportedTokenTypeException()
 
@@ -246,25 +311,17 @@ class TokenService:
             user_id = uuid.UUID(payload["sub"])
             session_id = uuid.UUID(payload["sid"])
             token_id = uuid.UUID(payload["jti"])
-            issued_at_raw = payload["iat"]
-            not_before_raw = payload["nbf"]
-            expires_at_raw = payload["exp"]
-            for claim_name, claim_value in (
-                ("iat", issued_at_raw),
-                ("nbf", not_before_raw),
-                ("exp", expires_at_raw),
-            ):
-                if isinstance(claim_value, bool) or not isinstance(claim_value, (int, float)):
-                    raise ValueError(f"{claim_name} must be numeric.")
-            issued_at = datetime.fromtimestamp(issued_at_raw, tz=timezone.utc)
-            not_before = datetime.fromtimestamp(not_before_raw, tz=timezone.utc)
-            expires_at = datetime.fromtimestamp(expires_at_raw, tz=timezone.utc)
+            issued_at = self._numeric_date(payload["iat"], claim_name="iat")
+            not_before = self._numeric_date(payload["nbf"], claim_name="nbf")
+            expires_at = self._numeric_date(payload["exp"], claim_name="exp")
         except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
             raise InvalidTokenClaimsException() from exc
 
         current_time = self._utc_now(now)
         if expires_at <= issued_at or not_before > expires_at:
             raise InvalidTokenClaimsException()
+        if expires_at <= current_time:
+            raise ExpiredAccessTokenException()
         if issued_at > current_time or not_before > current_time:
             raise InvalidTokenClaimsException()
 
@@ -283,12 +340,11 @@ class TokenService:
         *,
         now: datetime | None = None,
     ) -> tuple[User, AuthSession, AccessTokenClaims]:
-        """Resolve a valid JWT to an active user and persistent session.
+        """Resolve a valid JWT to an active user and active persistent session.
 
-        This performs a database-backed session check. It does not make
-        stateless access JWTs instantly revocable: session state is checked on
-        every call, so consumers must consistently use this method for that
-        guarantee to apply.
+        Every request must use this database-backed authentication path if
+        immediate session revocation is part of the application's security
+        guarantee. Verifying the JWT signature alone is not sufficient.
         """
 
         current_time = self._utc_now(now)
@@ -323,20 +379,37 @@ class TokenService:
         self,
         request: RefreshTokenRequest,
         *,
+        client_ip: str,
         now: datetime | None = None,
     ) -> TokenPairResponse:
-        """Rotate a refresh token, detecting replay and revoking its session."""
+        """Rotate a refresh token and revoke the session if replay is detected.
+
+        Rate limiting uses the source IP plus a digest of the supplied token.
+        The raw bearer credential is never sent to the limiter or persisted.
+        Rate-limit accounting commits independently before the rotation
+        transaction begins, so a failed refresh attempt still consumes budget.
+        """
 
         if not isinstance(request, RefreshTokenRequest):
             raise TypeError("request must be a RefreshTokenRequest instance.")
+        if not isinstance(client_ip, str) or not client_ip.strip():
+            raise ValueError("client_ip is required for refresh-token rotation.")
 
-        current_time = self._utc_now(now)
         raw_refresh_token = request.refresh_token.get_secret_value()
         token_hash_value = hash_token(raw_refresh_token)
 
+        await self.rate_limiter.enforce(
+            AuthenticationRateLimitOperation.TOKEN_REFRESH,
+            identifiers={"ip": client_ip, "identity": token_hash_value},
+        )
+
+        current_time = self._utc_now(now)
+
         try:
-            refresh_token = await self.token_repository.get_refresh_token_by_hash_for_update(
-                token_hash_value
+            refresh_token = (
+                await self.token_repository.get_refresh_token_by_hash_for_update(
+                    token_hash_value
+                )
             )
             if refresh_token is None:
                 raise InvalidRefreshTokenException()
@@ -359,8 +432,8 @@ class TokenService:
                         reason=SessionRevocationReason.REFRESH_TOKEN_REUSE,
                         revoked_at=current_time,
                     )
-                # Security revocation must commit before the exception is
-                # propagated. A surrounding exception handler must not undo it.
+                # Commit the security response before raising. The following
+                # rollback cannot undo an already committed revocation.
                 await self.session.commit()
                 raise RefreshTokenReuseDetectedException()
 
@@ -417,10 +490,13 @@ class TokenService:
             return token_pair
 
         except BaseException:
-            # A committed replay/deactivation response has no active transaction;
-            # rollback is therefore harmless and cannot undo the security event.
-            try:
-                await self.session.rollback()
-            except SQLAlchemyError:
-                logger.exception("Database rollback failed during refresh rotation.")
+            await self._rollback_safely("refresh-token rotation")
             raise
+
+    async def _rollback_safely(self, operation: str) -> None:
+        """Rollback without masking the original service failure."""
+
+        try:
+            await self.session.rollback()
+        except SQLAlchemyError:
+            logger.exception("Database rollback failed during %s.", operation)
